@@ -1,0 +1,556 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score,
+    f1_score, classification_report, confusion_matrix
+)
+
+st.set_page_config(
+    page_title="Crop Recommendation Dashboard",
+    page_icon="🌱",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+st.markdown("""
+<style>
+.main-header {
+    font-size: 2rem; font-weight: 700;
+    color: #1a5276; text-align: center; padding: 1rem 0 0.2rem;
+}
+.sub-header {
+    font-size: 0.95rem; color: #5d6d7e;
+    text-align: center; margin-bottom: 1.5rem;
+}
+</style>
+""", unsafe_allow_html=True)
+
+CROP_CLASSES = [
+    "Rice", "Wheat", "Maize", "Barley", "Millet",
+    "Cotton", "Sugarcane", "Pulses", "Coffee", "Soybean"
+]
+
+CROP_EMOJI = {
+    "Rice": "🌾", "Wheat": "🌿", "Maize": "🌽", "Barley": "🌱",
+    "Millet": "🌾", "Cotton": "🌸", "Sugarcane": "🎋",
+    "Pulses": "🫘", "Coffee": "☕", "Soybean": "🫘",
+    "Tomato": "🍅", "Potato": "🥔"
+}
+
+SOIL_TYPES = ["Sandy", "Loamy", "Clay", "Silt"]
+REGIONS = ["North", "South", "East", "West", "Central"]
+SEASONS = ["Kharif", "Rabi", "Zaid"]
+IRRIGATION = ["Sprinkler", "Canal", "Rainfed", "Drip"]
+
+@st.cache_data(show_spinner="Memuat & memproses dataset...")
+def load_and_preprocess(uploaded_file):
+    if uploaded_file is not None:
+        df = pd.read_csv(uploaded_file)
+    else:
+        np.random.seed(42)
+        n = 10000
+        crops_dist = {
+            "Rice": 3700, "Wheat": 2440, "Millet": 1255,
+            "Sugarcane": 1055, "Barley": 395, "Cotton": 315,
+            "Maize": 150, "Pulses": 155, "Coffee": 250, "Soybean": 285
+        }
+        labels = []
+        for crop, count in crops_dist.items():
+            labels.extend([crop] * count)
+        np.random.shuffle(labels)
+
+        df = pd.DataFrame({
+            "N": np.random.randint(20, 160, n),
+            "P": np.random.randint(10, 90, n),
+            "K": np.random.randint(10, 120, n),
+            "Soil_pH": np.round(np.random.uniform(4.5, 8.5, n), 2),
+            "Soil_Moisture": np.round(np.random.uniform(15, 65, n), 2),
+            "Soil_Type": np.random.choice(SOIL_TYPES, n),
+            "Organic_Carbon": np.round(np.random.uniform(0.2, 1.5, n), 2),
+            "Electrical_Conductivity": np.round(np.random.uniform(0.1, 2.2, n), 2),
+            "Temperature": np.round(np.random.uniform(10, 40, n), 2),
+            "Humidity": np.round(np.random.uniform(20, 95, n), 2),
+            "Rainfall": np.round(np.random.uniform(200, 3000, n), 2),
+            "Sunlight_Hours": np.round(np.random.uniform(3, 13, n), 2),
+            "Wind_Speed": np.round(np.random.uniform(1, 22, n), 2),
+            "Region": np.random.choice(REGIONS, n),
+            "Altitude": np.random.randint(0, 2500, n),
+            "Season": np.random.choice(SEASONS, n),
+            "Irrigation_Type": np.random.choice(IRRIGATION, n),
+            "Fertilizer_Used": np.round(np.random.uniform(50, 350, n), 2),
+            "Previous_Crop": np.random.choice(
+                ["Wheat", "Rice", "Cotton", "Pulses", "Maize"], n
+            ),
+            "Recommended_Crop": labels
+        })
+
+    # Drop Previous_Crop (data leakage)
+    df = df.drop(columns=["Previous_Crop"], errors="ignore")
+
+    # Label encoding kolom kategorik
+    cat_cols = ["Soil_Type", "Region", "Season", "Irrigation_Type"]
+    le_dict = {}
+    for col in cat_cols:
+        le = LabelEncoder()
+        df[col] = le.fit_transform(df[col].astype(str))
+        le_dict[col] = le
+
+    # Binning Soil_pH
+    df["Soil_pH_Bin"] = pd.cut(
+        df["Soil_pH"], bins=[4.5, 6.0, 7.0, 8.5],
+        labels=["Acidic", "Neutral", "Alkaline"]
+    )
+    df["Soil_pH_Bin"] = LabelEncoder().fit_transform(
+        df["Soil_pH_Bin"].astype(str)
+    )
+
+    # Binning Altitude
+    df["Altitude_Bin"] = pd.cut(
+        df["Altitude"], bins=3,
+        labels=["Rendah", "Sedang", "Tinggi"]
+    )
+    df["Altitude_Bin"] = LabelEncoder().fit_transform(
+        df["Altitude_Bin"].astype(str)
+    )
+
+    return df, le_dict
+
+@st.cache_resource(show_spinner="Training 3 model...")
+def train_models(_df):
+    feature_cols = [
+        c for c in _df.columns
+        if c not in ["Recommended_Crop"]
+    ]
+    X = _df[feature_cols]
+    y = _df["Recommended_Crop"]
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    # StandardScaler untuk fitur numerik
+    num_cols = [
+        "N", "P", "K", "Soil_pH", "Soil_Moisture",
+        "Organic_Carbon", "Electrical_Conductivity",
+        "Temperature", "Humidity", "Rainfall",
+        "Sunlight_Hours", "Wind_Speed", "Altitude", "Fertilizer_Used"
+    ]
+    num_cols = [c for c in num_cols if c in X.columns]
+    scaler = StandardScaler()
+    X_train_sc = X_train.copy()
+    X_test_sc  = X_test.copy()
+    X_train_sc[num_cols] = scaler.fit_transform(X_train[num_cols])
+    X_test_sc[num_cols]  = scaler.transform(X_test[num_cols])
+
+    models = {
+        "Decision Tree": DecisionTreeClassifier(
+            criterion="gini", random_state=42
+        ),
+        "Random Forest": RandomForestClassifier(
+            n_estimators=100, criterion="gini", random_state=42, n_jobs=-1
+        ),
+        "K-Nearest Neighbor": KNeighborsClassifier(n_neighbors=5),
+    }
+
+    results = {}
+    for name, model in models.items():
+        model.fit(X_train_sc, y_train)
+        y_pred = model.predict(X_test_sc)
+        labels = sorted(y.unique())
+        results[name] = {
+            "model":     model,
+            "scaler":    scaler,
+            "features":  feature_cols,
+            "num_cols":  num_cols,
+            "accuracy":  accuracy_score(y_test, y_pred),
+            "precision": precision_score(y_test, y_pred, average="weighted", zero_division=0),
+            "recall":    recall_score(y_test, y_pred, average="weighted", zero_division=0),
+            "f1":        f1_score(y_test, y_pred, average="weighted", zero_division=0),
+            "report":    classification_report(y_test, y_pred, output_dict=True),
+            "cm":        confusion_matrix(y_test, y_pred, labels=labels),
+            "labels":    labels,
+        }
+    return results
+
+# ── Sidebar ───────────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.title("🌱 Crop Recommendation")
+    st.caption("Mini Project Penggalian Data")
+    st.markdown("---")
+    uploaded = st.file_uploader(
+        "Upload CSV dataset (opsional)",
+        type=["csv"],
+        help="Kolom wajib: N, P, K, Soil_pH, ..., Recommended_Crop"
+    )
+    st.markdown("---")
+    page = st.radio("Navigasi", [
+        "🏠 Overview",
+        "📊 Eksplorasi Data",
+        "🤖 Evaluasi Model",
+        "🔍 Uji / Prediksi",
+    ])
+
+df, le_dict = load_and_preprocess(uploaded)
+results      = train_models(df)
+
+# ── Overview ──────────────────────────────────────────────────────────────────
+if page == "🏠 Overview":
+    st.markdown(
+        '<div class="main-header">🌱 Crop Recommendation Dashboard</div>',
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        '<div class="sub-header">Data Mining · Klasifikasi Rekomendasi Tanaman · DT | RF | KNN</div>',
+        unsafe_allow_html=True
+    )
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total Data",  f"{len(df):,}")
+    c2.metric("Fitur Input", len(df.columns) - 1)
+    c3.metric("Kelas Tanaman", df["Recommended_Crop"].nunique())
+    c4.metric("Missing Values", int(df.isnull().sum().sum()))
+
+    st.markdown("---")
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.subheader("📋 Business Objective")
+        st.info(
+            "Sistem ini membantu menentukan **jenis tanaman terbaik** berdasarkan "
+            "kondisi lahan (N, P, K, pH, dll) dan iklim (suhu, curah hujan, dll) "
+            "menggunakan metode **Data Mining klasifikasi**."
+        )
+        st.subheader("🎯 Target Kelas (10 Tanaman)")
+        crop_cols = st.columns(5)
+        for i, crop in enumerate(CROP_CLASSES):
+            crop_cols[i % 5].markdown(
+                f"{CROP_EMOJI.get(crop, '🌿')} **{crop}**"
+            )
+
+    with col2:
+        st.subheader("⚙️ Pipeline Preprocessing")
+        st.markdown("""
+        | Tahap | Teknik |
+        |-------|--------|
+        | Data Cleaning | Cek missing, duplikat, drop `Previous_Crop` |
+        | Encoding | Label Encoding (Soil_Type, Region, Season, Irrigation) |
+        | Normalisasi | StandardScaler (N, P, K, Rainfall, dll) |
+        | Binning | Soil_pH → Acidic/Neutral/Alkaline; Altitude → Rendah/Sedang/Tinggi |
+        | Split | 80% Train / 20% Test, stratify=y |
+        """)
+
+        st.subheader("🔬 Model yang Diuji")
+        st.markdown("""
+        | Model | Parameter Utama |
+        |-------|----------------|
+        | Decision Tree | criterion=gini, random_state=42 |
+        | Random Forest | 100 trees, gini, random_state=42 |
+        | KNN | K=5, Euclidean distance |
+        """)
+
+# ── Eksplorasi Data ───────────────────────────────────────────────────────────
+elif page == "📊 Eksplorasi Data":
+    st.header("📊 Eksplorasi Dataset")
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "Distribusi Kelas", "Statistik Fitur", "Korelasi", "Sample Data"
+    ])
+
+    with tab1:
+        crop_counts = df["Recommended_Crop"].value_counts()
+        col1, col2 = st.columns(2)
+        with col1:
+            fig, ax = plt.subplots(figsize=(7, 5))
+            colors = plt.cm.Set3(np.linspace(0, 1, len(crop_counts)))
+            bars = ax.barh(
+                crop_counts.index[::-1],
+                crop_counts.values[::-1],
+                color=colors[::-1]
+            )
+            for bar in bars:
+                ax.text(
+                    bar.get_width() + 10,
+                    bar.get_y() + bar.get_height()/2,
+                    f"{int(bar.get_width()):,}",
+                    va="center", fontsize=9
+                )
+            ax.set_title("Jumlah Data per Kelas Tanaman", fontweight="bold")
+            ax.set_xlabel("Jumlah")
+            ax.grid(axis="x", alpha=0.3)
+            st.pyplot(fig)
+        with col2:
+            fig2, ax2 = plt.subplots(figsize=(6, 5))
+            ax2.pie(
+                crop_counts.values,
+                labels=crop_counts.index,
+                autopct="%1.1f%%",
+                startangle=90,
+                colors=plt.cm.Set3(np.linspace(0, 1, len(crop_counts))),
+                wedgeprops={"edgecolor": "white", "linewidth": 1.5}
+            )
+            ax2.set_title("Proporsi Kelas Tanaman", fontweight="bold")
+            st.pyplot(fig2)
+
+    with tab2:
+        num_feats = ["N", "P", "K", "Soil_pH", "Temperature",
+                     "Humidity", "Rainfall", "Fertilizer_Used"]
+        num_feats = [f for f in num_feats if f in df.columns]
+        st.dataframe(
+            df[num_feats].describe().round(2),
+            use_container_width=True
+        )
+        feat_sel = st.selectbox("Pilih fitur untuk histogram:", num_feats)
+        fig3, ax3 = plt.subplots(figsize=(8, 4))
+        ax3.hist(df[feat_sel], bins=40, color="#2e86c1", edgecolor="white", alpha=0.8)
+        ax3.set_title(f"Distribusi {feat_sel}", fontweight="bold")
+        ax3.set_xlabel(feat_sel); ax3.set_ylabel("Frekuensi")
+        ax3.grid(axis="y", alpha=0.3)
+        st.pyplot(fig3)
+
+    with tab3:
+        num_cols_corr = ["N", "P", "K", "Soil_pH", "Soil_Moisture",
+                         "Temperature", "Humidity", "Rainfall", "Altitude"]
+        num_cols_corr = [c for c in num_cols_corr if c in df.columns]
+        fig4, ax4 = plt.subplots(figsize=(10, 8))
+        corr = df[num_cols_corr].corr()
+        mask = np.triu(np.ones_like(corr, dtype=bool))
+        sns.heatmap(
+            corr, mask=mask, annot=True, fmt=".2f",
+            cmap="RdYlGn", center=0, ax=ax4,
+            linewidths=0.5, annot_kws={"size": 9}
+        )
+        ax4.set_title("Korelasi Antar Fitur Numerik", fontweight="bold")
+        st.pyplot(fig4)
+
+    with tab4:
+        st.dataframe(
+            df[["N", "P", "K", "Soil_pH", "Temperature",
+                "Rainfall", "Season", "Recommended_Crop"]].head(200),
+            use_container_width=True, height=400
+        )
+
+# ── Evaluasi Model ────────────────────────────────────────────────────────────
+elif page == "🤖 Evaluasi Model":
+    st.header("🤖 Evaluasi & Perbandingan Model")
+
+    summary = pd.DataFrame([
+        {
+            "Model":     k,
+            "Accuracy":  round(v["accuracy"],  4),
+            "Precision": round(v["precision"], 4),
+            "Recall":    round(v["recall"],    4),
+            "F1-Score":  round(v["f1"],        4),
+        }
+        for k, v in results.items()
+    ])
+
+    st.subheader("Perbandingan Performa Keseluruhan")
+    st.dataframe(
+        summary.set_index("Model").style.highlight_max(
+            axis=0, color="#d5f5e3"
+        ),
+        use_container_width=True
+    )
+
+    # Bar chart perbandingan
+    metrics_key = ["accuracy", "precision", "recall", "f1"]
+    metrics_lbl = ["Accuracy", "Precision", "Recall", "F1-Score"]
+    x      = np.arange(len(metrics_lbl))
+    width  = 0.25
+    colors = ["#2e86c1", "#27ae60", "#e74c3c"]
+
+    fig, ax = plt.subplots(figsize=(11, 5))
+    for i, (name, res) in enumerate(results.items()):
+        vals = [res[mk] for mk in metrics_key]
+        bars = ax.bar(
+            x + i * width, vals, width,
+            label=name, color=colors[i],
+            zorder=3, edgecolor="white"
+        )
+        for bar in bars:
+            ax.text(
+                bar.get_x() + bar.get_width()/2,
+                bar.get_height() + 0.005,
+                f"{bar.get_height():.3f}",
+                ha="center", va="bottom", fontsize=8, fontweight="bold"
+            )
+    ax.set_xticks(x + width)
+    ax.set_xticklabels(metrics_lbl)
+    ax.set_ylim(0.4, 1.05)
+    ax.set_title("Perbandingan Metrik — DT vs RF vs KNN", fontweight="bold")
+    ax.legend(); ax.grid(axis="y", alpha=0.3, zorder=0)
+    st.pyplot(fig)
+
+    st.markdown("---")
+    st.subheader("Detail Per Model")
+    exp_sel = st.selectbox("Pilih Model:", list(results.keys()))
+    r = results[exp_sel]
+
+    col1, col2 = st.columns([1, 1])
+    with col1:
+        st.write("**Classification Report**")
+        report_df = pd.DataFrame(r["report"]).transpose().round(3)
+        st.dataframe(report_df, use_container_width=True)
+
+    with col2:
+        st.write("**Confusion Matrix**")
+        fig_cm, ax_cm = plt.subplots(figsize=(8, 7))
+        sns.heatmap(
+            r["cm"], annot=True, fmt="d", cmap="Greens",
+            xticklabels=r["labels"],
+            yticklabels=r["labels"],
+            ax=ax_cm, linewidths=0.4,
+            annot_kws={"size": 8}
+        )
+        ax_cm.set_title(f"Confusion Matrix — {exp_sel}", fontweight="bold")
+        ax_cm.set_xlabel("Predicted"); ax_cm.set_ylabel("True")
+        plt.xticks(rotation=45, ha="right")
+        plt.yticks(rotation=0)
+        plt.tight_layout()
+        st.pyplot(fig_cm)
+
+# ── Uji Model ─────────────────────────────────────────────────────────────────
+elif page == "🔍 Uji / Prediksi":
+    st.header("🔍 Uji Model — Prediksi Tanaman")
+
+    model_sel = st.selectbox(
+        "Pilih Model untuk Prediksi:",
+        list(results.keys())
+    )
+
+    st.subheader("📝 Input Kondisi Lahan & Iklim")
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        st.markdown("**Parameter Tanah**")
+        N   = st.slider("N - Nitrogen (mg/kg)", 20, 160, 90)
+        P   = st.slider("P - Fosfor (mg/kg)", 10, 90, 45)
+        K   = st.slider("K - Kalium (mg/kg)", 10, 120, 60)
+        pH  = st.slider("Soil pH", 4.5, 8.5, 6.5)
+        moist = st.slider("Soil Moisture (%)", 15.0, 65.0, 35.0)
+        soil_type = st.selectbox("Soil Type", SOIL_TYPES)
+        org_c = st.slider("Organic Carbon", 0.2, 1.5, 0.7)
+        ec    = st.slider("Electrical Conductivity (dS/m)", 0.1, 2.2, 0.8)
+
+    with col2:
+        st.markdown("**Parameter Iklim**")
+        temp  = st.slider("Temperature (°C)", 10.0, 40.0, 25.0)
+        hum   = st.slider("Humidity (%)", 20.0, 95.0, 55.0)
+        rain  = st.slider("Rainfall (mm)", 200.0, 3000.0, 1000.0)
+        sun   = st.slider("Sunlight Hours/day", 3.0, 13.0, 8.0)
+        wind  = st.slider("Wind Speed (km/h)", 1.0, 22.0, 8.0)
+
+    with col3:
+        st.markdown("**Parameter Lahan**")
+        region   = st.selectbox("Region", REGIONS)
+        altitude = st.slider("Altitude (mdpl)", 0, 2499, 500)
+        season   = st.selectbox("Season", SEASONS)
+        irrig    = st.selectbox("Irrigation Type", IRRIGATION)
+        fert     = st.slider("Fertilizer Used (kg/ha)", 50.0, 350.0, 150.0)
+
+    if st.button("🌱 Prediksi Tanaman", type="primary", use_container_width=True):
+        r = results[model_sel]
+
+        # Encode kategorik manual
+        le_soil   = LabelEncoder().fit(SOIL_TYPES)
+        le_region = LabelEncoder().fit(REGIONS)
+        le_season = LabelEncoder().fit(SEASONS)
+        le_irrig  = LabelEncoder().fit(IRRIGATION)
+
+        soil_enc   = le_soil.transform([soil_type])[0]
+        region_enc = le_region.transform([region])[0]
+        season_enc = le_season.transform([season])[0]
+        irrig_enc  = le_irrig.transform([irrig])[0]
+
+        # Binning
+        ph_bin  = 0 if pH <= 6.0 else (1 if pH <= 7.0 else 2)
+        alt_bin = 0 if altitude <= 833 else (1 if altitude <= 1666 else 2)
+
+        input_dict = {
+            "N": N, "P": P, "K": K, "Soil_pH": pH,
+            "Soil_Moisture": moist, "Soil_Type": soil_enc,
+            "Organic_Carbon": org_c, "Electrical_Conductivity": ec,
+            "Temperature": temp, "Humidity": hum, "Rainfall": rain,
+            "Sunlight_Hours": sun, "Wind_Speed": wind,
+            "Region": region_enc, "Altitude": altitude,
+            "Season": season_enc, "Irrigation_Type": irrig_enc,
+            "Fertilizer_Used": fert,
+            "Soil_pH_Bin": ph_bin, "Altitude_Bin": alt_bin
+        }
+
+        feature_cols = r["features"]
+        input_df = pd.DataFrame(
+            [[input_dict.get(f, 0) for f in feature_cols]],
+            columns=feature_cols
+        )
+
+        num_cols = r["num_cols"]
+        input_df[num_cols] = r["scaler"].transform(input_df[num_cols])
+
+        pred  = r["model"].predict(input_df)[0]
+        emoji = CROP_EMOJI.get(pred, "🌿")
+
+        st.markdown(f"""
+        <div style="background:linear-gradient(135deg,#1a5276,#27ae60);
+                    color:white;padding:2rem;border-radius:16px;
+                    text-align:center;margin:1rem 0">
+            <h1 style="margin:0;font-size:3rem">{emoji}</h1>
+            <h2 style="margin:0.5rem 0">Tanaman yang Direkomendasikan</h2>
+            <h1 style="margin:0;font-size:2.5rem;font-weight:700">{pred}</h1>
+            <p style="margin:0.5rem 0;opacity:0.85">Model: {model_sel}</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+        if hasattr(r["model"], "predict_proba"):
+            proba = r["model"].predict_proba(input_df)[0]
+            prob_df = pd.DataFrame({
+                "Tanaman": r["model"].classes_,
+                "Probabilitas": proba
+            }).sort_values("Probabilitas", ascending=True).tail(8)
+
+            fig_p, ax_p = plt.subplots(figsize=(7, 4))
+            colors_p = [
+                "#27ae60" if c == pred else "#aed6f1"
+                for c in prob_df["Tanaman"]
+            ]
+            ax_p.barh(prob_df["Tanaman"], prob_df["Probabilitas"],
+                      color=colors_p)
+            for i, v in enumerate(prob_df["Probabilitas"]):
+                ax_p.text(v + 0.003, i, f"{v:.3f}",
+                          va="center", fontsize=10, fontweight="bold")
+            ax_p.set_xlim(0, 1.15)
+            ax_p.set_title("Probabilitas per Kelas Tanaman", fontweight="bold")
+            ax_p.grid(axis="x", alpha=0.3)
+            st.pyplot(fig_p)
+
+    st.markdown("---")
+    st.subheader("📁 Prediksi Batch (Upload CSV)")
+    st.caption("CSV harus punya kolom fitur yang sama dengan dataset training")
+    batch_file = st.file_uploader("Upload CSV batch", type=["csv"], key="batch")
+
+    if batch_file:
+        bdf = pd.read_csv(batch_file)
+        r = results[model_sel]
+        feature_cols = r["features"]
+
+        if all(f in bdf.columns for f in feature_cols):
+            X_b = bdf[feature_cols].copy()
+            X_b[r["num_cols"]] = r["scaler"].transform(X_b[r["num_cols"]])
+            bdf["Prediksi_Tanaman"] = r["model"].predict(X_b)
+            st.dataframe(bdf, use_container_width=True)
+            st.download_button(
+                "⬇️ Download Hasil Prediksi",
+                data=bdf.to_csv(index=False).encode("utf-8"),
+                file_name="hasil_prediksi_tanaman.csv",
+                mime="text/csv"
+            )
+        else:
+            missing = [f for f in feature_cols if f not in bdf.columns]
+            st.error(f"Kolom tidak lengkap. Kolom yang kurang: {missing}")
